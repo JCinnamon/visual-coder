@@ -213,6 +213,10 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 .toast.success{background:var(--accent)}.toast.error{background:var(--danger)}
 .toast.info{background:var(--primary)}.toast.warning{background:var(--warning)}
 @keyframes toastIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+.sum-table{width:100%;border-collapse:collapse;font-size:.8rem;margin:.4rem 0 .8rem}
+.sum-table th,.sum-table td{padding:4px 8px;border-bottom:1px solid #ddd;text-align:right}
+.sum-table th:first-child,.sum-table td:first-child{text-align:left}
+.sum-sw{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:6px;vertical-align:-1px}
 </style>
 <script data-goatcounter="https://jcinnamon.goatcounter.com/count" async src="https://gc.zgo.at/count.js"></script>
 </head>
@@ -252,6 +256,7 @@ input[type=range]{width:100%;accent-color:var(--accent)}
         <span id="lib-stats"></span>
         <span class="spacer"></span>
         <button class="btn btn-outline btn-sm" onclick="document.getElementById('session-input').click()">Import coder session</button>
+        <button class="btn btn-outline btn-sm" onclick="openCodeSummary()" title="How often each code was used: items, % of items and annotations, with a chart">Σ Code summary</button>
         <button class="btn btn-outline btn-sm" onclick="openAgreement()">Intercoder agreement</button>
         <button class="btn btn-outline btn-sm" onclick="exportAnnotationsCSV()">⇩ Annotations CSV</button>
         <button class="btn btn-outline btn-sm" onclick="exportCodebookCSV()">⇩ Codebook</button>
@@ -273,7 +278,8 @@ input[type=range]{width:100%;accent-color:var(--accent)}
           <section class="sidebar-section">
             <div class="section-title-row">
               <span class="section-title">Codebook (<span id="cb-count">0</span>)</span>
-              <button class="btn btn-outline btn-sm" onclick="exportCodebookCSV()">⇩ CSV</button>
+              <span><button class="btn btn-outline btn-sm" onclick="$('codebook-input').click()" title="Add codes from a CSV with columns code, colour, definition (e.g. a starter codebook)">⇪ Import</button>
+              <button class="btn btn-outline btn-sm" onclick="exportCodebookCSV()">⇩ CSV</button></span>
             </div>
             <div id="codebook-list"><div class="empty">No codes yet — add one below</div></div>
             <div class="add-code-row">
@@ -557,6 +563,7 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 </div>
 
 <input type="file" id="file-input" multiple accept="image/*,video/*" hidden onchange="addFiles(this.files);this.value=''">
+<input type="file" id="codebook-input" accept=".csv,text/csv" hidden onchange="importCodebookCSV(this.files[0]);this.value=''">
 <input type="file" id="session-input" accept=".json,application/json" hidden onchange="importSessionFile(this.files[0]);this.value=''">
 
 <div id="modal-back" onclick="if(event.target===this)closeModal()">
@@ -1348,6 +1355,101 @@ function exportSession() {
   };
   download(`${slug()}_session_${me}_${stamp()}.json`, JSON.stringify(payload, null, 2), 'application/json');
   toast(`Session exported (${mine.length} annotations by ${me})`, 'success');
+}
+
+// ── Codebook import (CSV: code, colour, definition) ─────────
+function parseCSV(text) {
+  const rows = []; let row = [], f = '', q = false;
+  text = text.replace(/^\uFEFF/, '');
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) { if (ch === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += ch; }
+    else if (ch === '"') q = true;
+    else if (ch === ',') { row.push(f); f = ''; }
+    else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[i + 1] === '\n') i++; row.push(f); rows.push(row); row = []; f = ''; }
+    else f += ch;
+  }
+  if (f !== '' || row.length) { row.push(f); rows.push(row); }
+  return rows.filter(r => r.some(c => c.trim() !== ''));
+}
+async function importCodebookCSV(file) {
+  if (!file) return;
+  const rows = parseCSV(await file.text());
+  if (!rows.length) { toast('That CSV is empty', 'error'); return; }
+  const head = rows[0].map(h => h.trim().toLowerCase());
+  let iName = head.findIndex(h => ['code', 'name', 'code name'].includes(h));
+  const iCol = head.findIndex(h => ['colour', 'color'].includes(h));
+  const iDef = head.findIndex(h => ['definition', 'description', 'rule', 'notes'].includes(h));
+  let body = rows.slice(1);
+  if (iName < 0) { iName = 0; body = rows; }          // no header row: first column is the code name
+  let added = 0, updated = 0;
+  for (const r of body) {
+    const name = (r[iName] || '').trim(); if (!name) continue;
+    const col = iCol >= 0 ? (r[iCol] || '').trim() : '';
+    const def = iDef >= 0 ? (r[iDef] || '').trim() : '';
+    const local = state.project.codebook.find(c => c.name.toLowerCase() === name.toLowerCase());
+    if (local) { if (def && !local.definition) { local.definition = def; updated++; } continue; }
+    state.project.codebook.push({ id: uid(), name, color: /^#[0-9a-f]{6}$/i.test(col) ? col : PALETTE[state.project.codebook.length % PALETTE.length], definition: def });
+    added++;
+  }
+  scheduleSave(); renderCodebook(); refreshFilterOptions();
+  toast(`Codebook: ${added} code${added === 1 ? '' : 's'} added` + (updated ? `, ${updated} definition${updated === 1 ? '' : 's'} filled in` : '') + (body.length - added - updated > 0 ? ' (codes you already had were kept)' : ''), 'success');
+}
+
+// ── Code summary: how often each code was used ──────────────
+function codeSummaryRows() {
+  const items = state.project.items, anns = state.project.annotations;
+  return state.project.codebook.map(c => {
+    const mine = anns.filter(a => a.codeIds.includes(c.id));
+    const itemSet = new Set(mine.map(a => a.itemId));
+    return { code: c, items: itemSet.size, pct: items.length ? 100 * itemSet.size / items.length : 0, anns: mine.length };
+  });
+}
+function codeSummarySVG(rows) {
+  const W = 640, rowH = 26, left = 170, right = 70, H = rows.length * rowH + 34;
+  const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  let g = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="system-ui,sans-serif" font-size="12"><rect width="100%" height="100%" fill="#fff"/>`;
+  g += `<text x="${left}" y="16" fill="#555" font-size="11">% of items with each code (n = ${state.project.items.length} items)</text>`;
+  rows.forEach((r, i) => {
+    const y = 26 + i * rowH, w = (W - left - right) * r.pct / 100;
+    const nm = r.code.name.length > 26 ? r.code.name.slice(0, 25) + '…' : r.code.name;
+    g += `<text x="${left - 8}" y="${y + 13}" text-anchor="end" fill="#222">${esc(nm)}</text>`;
+    g += `<rect x="${left}" y="${y}" width="${Math.max(w, 1)}" height="${rowH - 8}" rx="3" fill="${esc(r.code.color)}"/>`;
+    g += `<text x="${left + w + 6}" y="${y + 13}" fill="#222">${r.pct.toFixed(1)}% (${r.items})</text>`;
+  });
+  return g + '</svg>';
+}
+function openCodeSummary() {
+  const rows = codeSummaryRows();
+  if (!rows.length) { toast('Add some codes first', 'error'); return; }
+  const n = state.project.items.length, coded = new Set(state.project.annotations.map(a => a.itemId)).size;
+  const sorted = rows.slice().sort((a, b) => b.items - a.items);
+  window._codeSummary = sorted;
+  const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  let html = `<p style="font-size:.8rem;margin:0 0 .3rem">${n} item${n === 1 ? '' : 's'} in the library, ${coded} with at least one annotation. Each row counts the items where the code was applied at least once (any coder, any region).</p>`;
+  html += `<table class="sum-table"><thead><tr><th>Code</th><th>Items</th><th>% of items</th><th>Annotations</th></tr></thead><tbody>` +
+    sorted.map(r => `<tr><td><span class="sum-sw" style="background:${esc(r.code.color)}"></span>${esc(r.code.name)}</td><td>${r.items}</td><td>${r.pct.toFixed(1)}</td><td>${r.anns}</td></tr>`).join('') + `</tbody></table>`;
+  html += `<div id="code-sum-chart" style="overflow-x:auto">${codeSummarySVG(sorted)}</div>`;
+  html += `<div style="display:flex;gap:.5rem;margin-top:.6rem"><button class="btn btn-outline btn-sm" onclick="exportCodeSummaryCSV()">⇩ Summary CSV</button><button class="btn btn-outline btn-sm" onclick="exportCodeSummaryPNG()">⇩ Chart PNG</button></div>`;
+  openModal('Code summary', html);
+  $('modal').classList.add('wide');
+}
+function exportCodeSummaryCSV() {
+  const rows = window._codeSummary || [];
+  download(`${slug()}_code-summary_${stamp()}.csv`,
+    [csvRow(['code', 'colour', 'items_with_code', 'pct_of_items', 'annotations', 'total_items']),
+     ...rows.map(r => csvRow([r.code.name, r.code.color, r.items, r.pct.toFixed(1), r.anns, state.project.items.length]))].join('\n'), 'text/csv');
+  toast('Summary CSV downloaded', 'success');
+}
+function exportCodeSummaryPNG() {
+  const svg = codeSummarySVG(window._codeSummary || []);
+  const img = new Image();
+  img.onload = () => {
+    const c = document.createElement('canvas'); c.width = img.width * 2; c.height = img.height * 2;
+    const g = c.getContext('2d'); g.scale(2, 2); g.drawImage(img, 0, 0);
+    c.toBlob(b => { const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = `${slug()}_code-summary_${stamp()}.png`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); toast('Chart PNG downloaded', 'success'); }, 'image/png');
+  };
+  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
 }
 
 // ── Multi-coder: session import + merge ─────────────────────
